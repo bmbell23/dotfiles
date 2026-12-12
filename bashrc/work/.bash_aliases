@@ -348,3 +348,4 @@ gprn() {
   git push -u origin "$b" && gh pr create --base "$base" --fill
 }
 alias dockerin='baoin && baoenv docker && printf %s "$DOCKER_TOKEN" | docker login -u "$DOCKER_USERNAME" --password-stdin'
+alias jcd='baoenv jenkins && export JENKINS_TOKEN=$JENKINS_API_TOKEN_CI_DEVOPS'
