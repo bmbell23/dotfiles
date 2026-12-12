@@ -22,6 +22,13 @@ if [ -z "$PROJECTS_DIR" ]; then
     fi
 fi
 
+# Dotfiles checkout: wherever this file was sourced from, so newalias, pkg and
+# friends follow the clone when it moves. Can be overridden before sourcing.
+if [ -z "$DOTFILES_DIR" ]; then
+    DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    export DOTFILES_DIR
+fi
+
 # Prompt configuration
 PS1="[\u@\h \W]\\$ "
 

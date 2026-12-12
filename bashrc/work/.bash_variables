@@ -17,3 +17,18 @@ export CI_DEVOPS_URL="${JENKINS_URL_CI_DEVOPS:-https://ci.devops.colorado.datadi
 # Refresh with:  /path/to/login.sh bbell     (8h TTL)
 # The file holds only the token, never the password.
 [ -r "$HOME/.bao-token" ] && export BAO_TOKEN="$(cat "$HOME/.bao-token")"
+
+# Jenkins credentials, from OpenBao's jenkins/ secret -- the same thing as
+# typing 'baoenv jenkins' by hand. JENKINS_TOKEN is what our tools read and
+# JENKINS_DEVOPS_API_TOKEN is what eng's mcp-servers/setup.sh reads; both are
+# the ci.devops token, so nothing pins a copy of it anywhere. Quiet and a
+# no-op when not logged in: 'baoin', then 'baoenv jenkins' by hand.
+if declare -F baoenv >/dev/null && declare -F _bao_token_valid >/dev/null \
+        && _bao_token_valid 2>/dev/null; then
+    baoenv jenkins >/dev/null 2>&1
+    if [ -n "$JENKINS_API_TOKEN_CI_DEVOPS" ]; then
+        export JENKINS_TOKEN="$JENKINS_API_TOKEN_CI_DEVOPS"
+        export JENKINS_DEVOPS_API_TOKEN="$JENKINS_API_TOKEN_CI_DEVOPS"
+        export CI_DEVOPS_URL="${JENKINS_URL_CI_DEVOPS:-$CI_DEVOPS_URL}"
+    fi
+fi

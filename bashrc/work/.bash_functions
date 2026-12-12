@@ -951,7 +951,7 @@ function newalias() {
         return 1
     fi
 
-    local dotfiles_dir="${DOTFILES_DIR:-$HOME/projects/dotfiles}"
+    local dotfiles_dir="${DOTFILES_DIR:-$HOME/projects/BMB/dotfiles/dotfiles}"
     local aliases_file="$dotfiles_dir/bashrc/work/.bash_aliases"
     if [[ ! -f "$aliases_file" ]]; then
         echo "Error: $aliases_file not found (set DOTFILES_DIR?)" >&2
