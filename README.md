@@ -91,6 +91,25 @@ Example:
    source ~/.bashrc
    ```
 
+### macOS (zsh)
+
+Same two steps; `install.sh` sees Darwin and does the zsh setup instead:
+```bash
+git clone https://github.com/bmbell23/dotfiles.git ~/projects/dotfiles
+~/projects/dotfiles/install.sh
+```
+- `~/.zshrc` gets one line that sources `zsh/main.zsh`. The line is appended once, and
+  the rest of the file is left alone. A backup is made first.
+- `zsh/main.zsh` loads the portable `bashrc/conf.d` files in ksh emulation, so the bash
+  functions run unchanged and `complete -F` goes through `bashcompinit`. The bash-only
+  files are skipped (the list is at the top of the file). zsh history, completion styles,
+  BSD `ls` colors and a prompt replace them. `DOTFILES_ZSH_PROMPT=0` before the source line
+  keeps your own prompt.
+- A launchd agent (`~/Library/LaunchAgents/com.bmbell23.dotfiles.pull.plist`) runs
+  `git pull --ff-only` every 30 minutes. It's quiet when the pull fails (local commits,
+  offline). The last run's output is in `~/Library/Logs/dotfiles-pull.log`.
+- There's no crontab, no `.bashrc` and no `.dircolors` on macOS.
+
 ## Project Structure
 
 ```
@@ -100,9 +119,11 @@ dotfiles/
 │   │   ├── 10-aliases.sh  # Alias definitions
 │   │   ├── 20-functions.sh# Shell functions
 │   │   └── 30-package-management.sh
-│   ├── main.bashrc        # Main bashrc file
+│   ├── main.bashrc        # Main bashrc file (bash, Linux)
 │   ├── local.sh          # Machine-specific settings (gitignored)
 │   └── local.sh.example  # Template for local settings
+├── zsh/
+│   └── main.zsh           # zsh entry point (macOS): loads the portable conf.d files
 ├── packages/
 │   ├── packages.txt      # Package list
 │   └── install_packages.sh

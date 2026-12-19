@@ -45,15 +45,16 @@ gvc() {
         message="$1"
 
         # Check which project we're in and use appropriate method
+        # grep -E / sed only (no grep -P, no \s): macOS has BSD grep and sed.
         if [ -f "${git_root}/version.txt" ]; then
             # For dotfiles project, get version from version.txt
             current_version=$(cat "${git_root}/version.txt")
         elif [ -f "${git_root}/CHANGELOG.md" ]; then
-            current_version=$(grep -m 1 "## \[.*\]" "${git_root}/CHANGELOG.md" | grep -oP "\[\K[^\]]+")
+            current_version=$(grep -m 1 "## \[.*\]" "${git_root}/CHANGELOG.md" | sed -n 's/^[^[]*\[\([^]]*\)\].*/\1/p')
         elif [ -f "${git_root}/scripts/updates/update_version.py" ]; then
-            current_version=$(python3 -m scripts.updates.update_version --check | grep -oP '\d+\.\d+\.\d+' | head -n1 || true)
+            current_version=$(python3 -m scripts.updates.update_version --check | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)
         elif [ -f "${git_root}/pyproject.toml" ]; then
-            current_version=$(grep -m 1 "version\s*=\s*\".*\"" "${git_root}/pyproject.toml" | cut -d'"' -f2)
+            current_version=$(grep -m 1 "version[[:space:]]*=[[:space:]]*\".*\"" "${git_root}/pyproject.toml" | cut -d'"' -f2)
         fi
 
         if [ -z "$current_version" ]; then
@@ -90,15 +91,16 @@ gvc() {
         return 1
     fi
 
-    # Update version in appropriate files based on project type
+    # Update version in appropriate files based on project type.
+    # sed -i.bak, then rm: the one in-place form GNU and BSD (macOS) sed both take.
     if [ -f "${git_root}/version.txt" ]; then
         echo "$version" > "${git_root}/version.txt"
     elif [ -f "${git_root}/CHANGELOG.md" ]; then
-        sed -i "s/## \[.*\]/## [$version]/" "${git_root}/CHANGELOG.md"
+        sed -i.bak "s/## \[.*\]/## [$version]/" "${git_root}/CHANGELOG.md" && rm -f "${git_root}/CHANGELOG.md.bak"
     elif [ -f "${git_root}/scripts/updates/update_version.py" ]; then
         python3 -m scripts.updates.update_version --update "$version"
     elif [ -f "${git_root}/pyproject.toml" ]; then
-        sed -i "s/version = \".*\"/version = \"$version\"/" "${git_root}/pyproject.toml"
+        sed -i.bak "s/version = \".*\"/version = \"$version\"/" "${git_root}/pyproject.toml" && rm -f "${git_root}/pyproject.toml.bak"
     fi
 
     # Commit changes
@@ -186,7 +188,7 @@ EOF
 }
 
 sp() {
-    WORKSPACE="/home/$USER/projects/$1"
+    WORKSPACE="$HOME/projects/$1"
 
     local hour=$(date +%-H)  # Use %-H to remove leading zeros
     local name=${1:-$(whoami)}  # Use provided name or username if not provided
@@ -323,7 +325,7 @@ function pp() {
     local BULLET="*"
 
     # Store projects in an array
-    local projects=($(ls -d ~/projects/* | sed 's|/home/'$USER'/projects/||' | sort))
+    local projects=($(ls -d ~/projects/* | sed "s|^$HOME/projects/||" | sort))
     local project_count=${#projects[@]}
 
     # Calculate max project name length
