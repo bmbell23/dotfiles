@@ -1,46 +1,55 @@
 #!/bin/bash
-# Nightly snapshots of hoid's ~/projects on this Mac (DO-1801).
+# A live mirror of hoid's ~/projects on this Mac, plus daily snapshots of it (DO-1801).
 #
-#   hoid-projects-backup.sh run         take today's snapshot (what launchd runs)
-#   hoid-projects-backup.sh install     install the launchd agent: nightly at 02:30, and at login
-#   hoid-projects-backup.sh uninstall   remove the launchd agent (the snapshots stay)
-#   hoid-projects-backup.sh status      list the snapshots and the last run
+#   hoid-projects-backup.sh run         a mirror pass, then today's snapshot if it isn't taken (what launchd runs)
+#   hoid-projects-backup.sh install     install the launchd agent: a run every 5 minutes, and at login
+#   hoid-projects-backup.sh uninstall   remove the launchd agent (the mirror and snapshots stay)
+#   hoid-projects-backup.sh status      the mirror's last pass, the snapshots, the agent
 #
-# Pulls over ssh with the Mac's own rsync (Apple openrsync, protocol 29) into
-# ~/Backups/hoid-projects.noindex/<YYYY-MM-DD>, with "latest" pointing at the newest. Unchanged files
-# are hard links into the previous snapshot (--link-dest), so a night costs only what changed,
-# and a file deleted on hoid is still in the older snapshots. The 14 newest are kept.
-# A run writes into in-progress/ and renames it only when rsync finishes; an interrupted run
-# is picked up by the next one. If today's snapshot exists, a run does nothing. launchd runs
-# a missed 02:30 when the Mac wakes. Everything goes to ~/Library/Logs/hoid-projects-backup.log.
+# Mirror: ~/hoid-projects.noindex, one-way from hoid:projects/ over ssh with the Mac's own rsync
+# (Apple openrsync, protocol 29), --delete, so it is at most one interval behind. Treat it as
+# read-only: the next pass undoes any change made in it. It's outside ~/projects on purpose.
+# Snapshots: ~/Backups/hoid-projects.noindex/<YYYY-MM-DD>, taken locally from the mirror by the
+# first good pass of each day; "latest" points at the newest. Unchanged files are hard links into
+# the previous snapshot (--link-dest), so a day costs only what changed, and a file deleted on hoid
+# stays in the older snapshots. The 14 newest are kept. Snapshot files are copies, never links to
+# the mirror's files, so a change in the mirror can't reach a snapshot.
+# Passes that changed nothing don't log. Log: ~/Library/Logs/hoid-projects-backup.log.
+# .noindex keeps Spotlight out (a .metadata_never_index file is ignored on macOS 27).
 #
 # Overrides (environment; install copies the ones that are set into the agent):
-#   HOID_BACKUP_SRC          rsync source             (hoid:projects/)
-#   HOID_BACKUP_DEST         snapshot directory       (~/Backups/hoid-projects.noindex)
-#   HOID_BACKUP_KEEP         snapshots to keep        (14)
-#   HOID_BACKUP_MIN_FREE_GB  refuse to run below this (50)
-#   HOID_BACKUP_LOG          log file                 (~/Library/Logs/hoid-projects-backup.log)
-#   HOID_BACKUP_LABEL        launchd label            (com.bmbell23.hoid-projects-backup)
-#   HOID_BACKUP_TODAY        snapshot name, for tests (today, YYYY-MM-DD)
+#   HOID_BACKUP_SRC          rsync source                      (hoid:projects/)
+#   HOID_BACKUP_MIRROR       mirror directory                  (~/hoid-projects.noindex)
+#   HOID_BACKUP_DEST         snapshot directory                (~/Backups/hoid-projects.noindex)
+#   HOID_BACKUP_KEEP         snapshots to keep                 (14)
+#   HOID_BACKUP_INTERVAL     seconds between runs, for install (300)
+#   HOID_BACKUP_MIN_FREE_GB  no pass or snapshot below this    (50)
+#   HOID_BACKUP_LOG          log file                          (~/Library/Logs/hoid-projects-backup.log)
+#   HOID_BACKUP_LABEL        launchd label                     (com.bmbell23.hoid-projects-backup)
+#   HOID_BACKUP_TODAY        snapshot name, for tests          (today, YYYY-MM-DD)
 # Keep it bash 3.2: that's /bin/bash on macOS.
 
 set -u
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 
 SRC="${HOID_BACKUP_SRC:-hoid:projects/}"
-# .noindex keeps Spotlight out: 14 copies of every file would flood search results. (A
-# .metadata_never_index file inside is ignored on macOS 27; the name suffix works.)
+MIRROR="${HOID_BACKUP_MIRROR:-$HOME/hoid-projects.noindex}"
 DEST="${HOID_BACKUP_DEST:-$HOME/Backups/hoid-projects.noindex}"
 KEEP="${HOID_BACKUP_KEEP:-14}"
+# The full tree's file list (~236k entries, 5 MB) reaches the Mac in ~6 s, so a pass that changes
+# little is far shorter than this; the timed no-change pass is on DO-1801.
+INTERVAL="${HOID_BACKUP_INTERVAL:-300}"
 MIN_FREE_GB="${HOID_BACKUP_MIN_FREE_GB:-50}"
 LOG="${HOID_BACKUP_LOG:-$HOME/Library/Logs/hoid-projects-backup.log}"
 LABEL="${HOID_BACKUP_LABEL:-com.bmbell23.hoid-projects-backup}"
 TODAY="${HOID_BACKUP_TODAY:-$(date +%Y-%m-%d)}"
 # Rebuildable, and 1.7 GB of the 113 (DO-1801). A trailing / matches directories only.
 EXCLUDES=".venv venv node_modules __pycache__ .tox .pytest_cache"
-# Notify when a run fails and the newest snapshot is at least this many days old.
-STALE_DAYS=3
+# On battery below this charge, skip the pass.
+MIN_BATTERY=20
 SSH_CMD="ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=60 -o ServerAliveCountMax=10"
+# State lives with the snapshots: anything in the mirror that hoid doesn't have gets deleted.
+STATE="$DEST"
 
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
@@ -59,19 +68,19 @@ newest_snapshot() {
     list_snapshots | tail -n 1
 }
 
-last_run() {
-    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" > "$DEST/.last-run"
+free_gb() {
+    df -Pk "$1" | awk 'NR == 2 { print int($4 / 1048576) }'
 }
 
-# One run at a time: launchd won't overlap its own job, but a manual run could.
+# One run at a time: launchd won't overlap its own job, but a manual run could. A run that finds
+# the lock held by a live process leaves quietly (a long snapshot holds it for many intervals).
 LOCKDIR=""
 take_lock() {
     local pid
-    LOCKDIR="$DEST/.lock"
+    LOCKDIR="$STATE/.lock"
     if ! mkdir "$LOCKDIR" 2> /dev/null; then
         pid=$(cat "$LOCKDIR/pid" 2> /dev/null)
         if [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null; then
-            log "another run (pid $pid) is still going: nothing to do"
             LOCKDIR=""
             return 1
         fi
@@ -86,9 +95,64 @@ take_lock() {
 
 release_lock() {
     if [ -n "$LOCKDIR" ]; then
-        rm -f "$LOCKDIR/pid"
+        rm -f "$LOCKDIR/pid" "$TMP_OUT"
         rmdir "$LOCKDIR" 2> /dev/null
     fi
+}
+
+# The first failure is logged; repeats aren't, until a pass works again ("recovered").
+mirror_failed() {
+    if ! grep -q ' FAILED: ' "$STATE/.last-mirror" 2> /dev/null; then
+        log "mirror: FAILED: $*"
+        [ -s "$TMP_OUT" ] && grep -vE '^(sent|total size|Number|Total|Unmatched|Matched|File list|$)' "$TMP_OUT" | tail -n 20
+    fi
+    printf '%s FAILED: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" > "$STATE/.last-mirror"
+    # Once the mirror is a day behind, say so: at most once a day.
+    if [ -z "$(find "$STATE/.last-mirror-ok" -mmin -1440 2> /dev/null)" ] \
+        && [ "$(cat "$STATE/.notified" 2> /dev/null)" != "$TODAY" ]; then
+        echo "$TODAY" > "$STATE/.notified"
+        notify "The hoid mirror hasn't synced for a day: $*"
+    fi
+    return 1
+}
+
+mirror_pass() {
+    local start rc changes x
+    local -a args
+
+    if [ "$(free_gb "$MIRROR")" -lt "$MIN_FREE_GB" ]; then
+        mirror_failed "less than $MIN_FREE_GB GB free"
+        return 1
+    fi
+    args=(-rlpt --delete --delete-excluded --itemize-changes --stats -e "$SSH_CMD")
+    for x in $EXCLUDES; do
+        args+=("--exclude=$x/")
+    done
+    start=$(date +%s)
+    # caffeinate -s: no sleep during a pass on AC power; on battery the Mac sleeps as usual
+    # and the next pass carries on.
+    caffeinate -s rsync "${args[@]}" "$SRC" "$MIRROR/" > "$TMP_OUT" 2>&1
+    rc=$?
+    case $rc in
+        0 | 24) ;; # 24: files vanished on hoid mid-pass; the next pass has them
+        23) log "mirror: WARNING: some files could not be copied (rsync 23):"
+            grep -vE '^(\*deleting|[<>c.][fdLDS]|sent|total size|Number|Total|Unmatched|Matched|File list|$)' "$TMP_OUT" | tail -n 20 ;;
+        *) mirror_failed "rsync exited $rc (hoid unreachable?)"; return 1 ;;
+    esac
+
+    # Count what changed: created/updated/deleted entries, not directory timestamp updates.
+    changes=$(grep -cE '^(\*deleting |[<>c][fdLDS])' "$TMP_OUT")
+    if grep -q ' FAILED: ' "$STATE/.last-mirror" 2> /dev/null; then
+        log "mirror: recovered"
+    fi
+    if [ "$changes" -gt 0 ]; then
+        log "mirror: $changes changes in $(($(date +%s) - start))s"
+        if [ "$changes" -le 20 ]; then
+            grep -E '^(\*deleting |[<>c][fdLDS])' "$TMP_OUT" | sed 's/^/    /'
+        fi
+    fi
+    printf '%s ok: %s changes in %ss\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$changes" "$(($(date +%s) - start))" > "$STATE/.last-mirror"
+    touch "$STATE/.last-mirror-ok"
 }
 
 # A snapshot can hold read-only directories (copied with -p): make them writable first, or
@@ -110,104 +174,78 @@ prune() {
     done
 }
 
-# On a failed run: a notification only once the backups are going stale.
-fail() {
-    local newest cutoff
-    log "FAILED: $*"
-    last_run "FAILED: $*"
-    newest=$(newest_snapshot)
-    cutoff=$(date -v-${STALE_DAYS}d +%Y-%m-%d 2> /dev/null || date -d "${STALE_DAYS} days ago" +%Y-%m-%d)
-    if [ -z "$newest" ] || [ ! "$newest" \> "$cutoff" ]; then
-        notify "Backup failed and the newest snapshot is ${newest:-missing}: $*"
-    fi
-    exit 1
-}
-
-cmd_run() {
-    local host path free_gb prev rc start x
+# Today's snapshot, from the mirror. It goes into in-progress/ and is renamed when rsync
+# finishes; a failed one is picked up by the next pass.
+take_snapshot() {
+    local start rc prev
     local -a args
 
-    mkdir -p "$DEST" "$(dirname "$LOG")" || exit 1
-    if [ -t 1 ]; then
-        echo "Logging to $LOG"
+    if [ "$(free_gb "$DEST")" -lt "$MIN_FREE_GB" ]; then
+        log "snapshot: FAILED: less than $MIN_FREE_GB GB free"
+        return 1
     fi
+    args=(-rlpt --delete --stats)
+    prev=$(newest_snapshot)
+    if [ -n "$prev" ]; then
+        args+=("--link-dest=$DEST/$prev")
+    fi
+    log "snapshot: $MIRROR -> $DEST/$TODAY${prev:+ (unchanged files linked to $prev)}"
+    start=$(date +%s)
+    caffeinate -s rsync "${args[@]}" "$MIRROR/" "$DEST/in-progress/" > "$TMP_OUT" 2>&1
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        log "snapshot: FAILED: rsync exited $rc; in-progress/ is kept for the next pass"
+        tail -n 20 "$TMP_OUT"
+        return 1
+    fi
+    mv "$DEST/in-progress" "$DEST/$TODAY" || { log "snapshot: FAILED: could not rename in-progress"; return 1; }
+    ln -sfn "$TODAY" "$DEST/latest"
+    log "snapshot: $TODAY done in $(($(date +%s) - start))s, $(awk -F': ' '/^Number of files transferred/ { print $2 }' "$TMP_OUT") files copied"
+    prune
+}
+
+TMP_OUT=""
+cmd_run() {
+    mkdir -p "$MIRROR" "$DEST" "$(dirname "$LOG")" || exit 1
     # Keep the log small: the previous one is kept as .1.
     if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 5000000 ]; then
         mv -f "$LOG" "$LOG.1"
     fi
+    if [ -t 1 ]; then
+        echo "Logging to $LOG"
+    fi
     exec >> "$LOG" 2>&1
 
     take_lock || exit 0
-    if [ -d "$DEST/$TODAY" ]; then
-        log "skip: today's snapshot $DEST/$TODAY already exists"
-        exit 0
-    fi
-    log "start: $SRC -> $DEST/$TODAY"
+    TMP_OUT=$(mktemp "${TMPDIR:-/tmp}/hoid-projects-backup.XXXXXX") || exit 1
 
-    free_gb=$(df -Pk "$DEST" | awk 'NR == 2 { print int($4 / 1048576) }')
-    if [ "${free_gb:-0}" -lt "$MIN_FREE_GB" ]; then
-        fail "only ${free_gb} GB free on $DEST (minimum $MIN_FREE_GB)"
-    fi
-
-    # An unreachable host and a missing source say so here, instead of as an rsync error.
-    host="${SRC%%:*}"
-    path="${SRC#*:}"
-    if ! $SSH_CMD -n "$host" "test -d '$path'" < /dev/null; then
-        fail "$host unreachable, or $path is not a directory there"
+    if pmset -g batt 2> /dev/null | grep -q "'Battery Power'"; then
+        local pct
+        pct=$(pmset -g batt | grep -oE '[0-9]+%' | head -n 1 | tr -d %)
+        if [ -n "$pct" ] && [ "$pct" -lt "$MIN_BATTERY" ]; then
+            exit 0
+        fi
     fi
 
-    args=(-rlpt --delete --delete-excluded --stats -e "$SSH_CMD")
-    for x in $EXCLUDES; do
-        args+=("--exclude=$x/")
-    done
-    prev=$(newest_snapshot)
-    if [ -n "$prev" ]; then
-        args+=("--link-dest=$DEST/$prev")
-        log "unchanged files are hard links into $prev"
-    else
-        log "no earlier snapshot: this is a full copy"
+    mirror_pass || exit 1
+    if [ ! -d "$DEST/$TODAY" ]; then
+        take_snapshot || exit 1
     fi
-    if [ -d "$DEST/in-progress" ]; then
-        log "resuming the interrupted run in $DEST/in-progress"
-    fi
-
-    start=$(date +%s)
-    # caffeinate: no idle sleep while it copies (closing the lid still sleeps).
-    caffeinate -i rsync "${args[@]}" "$SRC" "$DEST/in-progress/"
-    rc=$?
-    case $rc in
-        0) ;;
-        24) log "WARNING: some files vanished on hoid during the copy (rsync 24): the snapshot is fine" ;;
-        23)
-            # Some files couldn't be read. Keep the snapshot (everything else is in it), but say so.
-            if [ -z "$(ls -A "$DEST/in-progress" 2> /dev/null)" ]; then
-                fail "rsync exited 23 and copied nothing"
-            fi
-            log "WARNING: rsync exited 23: some files could not be copied (see the errors above)"
-            notify "Snapshot $TODAY is missing some files: see $LOG"
-            ;;
-        *) fail "rsync exited $rc after $(($(date +%s) - start))s; in-progress/ is kept for the next run" ;;
-    esac
-
-    mv "$DEST/in-progress" "$DEST/$TODAY" || fail "could not rename in-progress to $TODAY"
-    ln -sfn "$TODAY" "$DEST/latest"
-    log "done: $DEST/$TODAY in $(($(date +%s) - start))s (rsync $rc)"
-    last_run "ok: $TODAY in $(($(date +%s) - start))s (rsync $rc)"
-    prune
 }
 
 cmd_status() {
     local s
+    echo "Mirror: $MIRROR"
+    echo "  last pass: $(cat "$STATE/.last-mirror" 2> /dev/null || echo never)"
     echo "Snapshots in $DEST (keeping $KEEP):"
     for s in $(list_snapshots); do
         echo "  $s"
     done
-    [ -d "$DEST/in-progress" ] && echo "  in-progress (an unfinished run)"
-    echo "Last run: $(cat "$DEST/.last-run" 2> /dev/null || echo never)"
+    [ -d "$DEST/in-progress" ] && echo "  in-progress (an unfinished snapshot)"
     echo "Free: $(df -h "$DEST" 2> /dev/null | awk 'NR == 2 { print $4 }')"
     if launchctl print "gui/$(id -u)/$LABEL" > /dev/null 2>&1; then
         echo "launchd agent $LABEL: loaded"
-        launchctl print "gui/$(id -u)/$LABEL" | awk '/^\t(state|runs|last exit code) =/'
+        launchctl print "gui/$(id -u)/$LABEL" | awk '/^\t(state|runs|last exit code|run interval) =/'
     else
         echo "launchd agent $LABEL: not loaded (install with: $0 install)"
     fi
@@ -225,7 +263,7 @@ cmd_install() {
 
     # Overrides set now go into the agent; unset ones follow the script's defaults.
     env=""
-    for var in HOID_BACKUP_SRC HOID_BACKUP_DEST HOID_BACKUP_KEEP HOID_BACKUP_MIN_FREE_GB HOID_BACKUP_LOG HOID_BACKUP_LABEL; do
+    for var in HOID_BACKUP_SRC HOID_BACKUP_MIRROR HOID_BACKUP_DEST HOID_BACKUP_KEEP HOID_BACKUP_MIN_FREE_GB HOID_BACKUP_LOG HOID_BACKUP_LABEL; do
         eval "val=\${$var:-}"
         if [ -n "$val" ]; then
             env="${env}        <key>${var}</key>
@@ -254,13 +292,8 @@ ${env}    </dict>
         <string>${script}</string>
         <string>run</string>
     </array>
-${env}    <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>2</integer>
-        <key>Minute</key>
-        <integer>30</integer>
-    </dict>
+${env}    <key>StartInterval</key>
+    <integer>${INTERVAL}</integer>
     <key>RunAtLoad</key>
     <true/>
     <key>ProcessType</key>
@@ -278,7 +311,7 @@ EOF
         sleep 2
         launchctl bootstrap "$domain" "$plist" || return 1
     fi
-    echo "launchd agent $LABEL loaded: $script run, nightly at 02:30 and at login"
+    echo "launchd agent $LABEL loaded: $script run, every ${INTERVAL}s and at login"
     echo "It starts a run now (RunAtLoad); follow it with: tail -f $LOG"
 }
 
@@ -286,7 +319,7 @@ cmd_uninstall() {
     local plist="$HOME/Library/LaunchAgents/$LABEL.plist"
     launchctl bootout "gui/$(id -u)/$LABEL" 2> /dev/null
     rm -f "$plist"
-    echo "launchd agent $LABEL removed; the snapshots in $DEST are untouched"
+    echo "launchd agent $LABEL removed; $MIRROR and the snapshots in $DEST are untouched"
 }
 
 case "${1:-}" in
@@ -295,7 +328,7 @@ case "${1:-}" in
     install) cmd_install ;;
     uninstall) cmd_uninstall ;;
     *)
-        sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
         exit 2
         ;;
 esac
