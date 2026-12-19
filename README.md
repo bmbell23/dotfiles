@@ -110,6 +110,25 @@ git clone https://github.com/bmbell23/dotfiles.git ~/projects/dotfiles
   offline). The last run's output is in `~/Library/Logs/dotfiles-pull.log`.
 - There's no crontab, no `.bashrc` and no `.dircolors` on macOS.
 
+### macOS: nightly snapshots of hoid's `~/projects`
+
+`scripts/mac/hoid-projects-backup.sh` pulls hoid's `~/projects` to the Mac over ssh, nightly. It's
+opt-in: `install.sh` doesn't set it up.
+```bash
+~/projects/dotfiles/scripts/mac/hoid-projects-backup.sh install   # launchd agent; starts a run now
+~/projects/dotfiles/scripts/mac/hoid-projects-backup.sh status    # snapshots, last run, agent state
+```
+- Snapshots go in `~/Backups/hoid-projects.noindex/<YYYY-MM-DD>`, and `latest` points at the newest.
+  Unchanged files are hard links into the previous snapshot (`--link-dest`), so a night costs only
+  what changed. The 14 newest are kept. The `.noindex` suffix keeps them out of Spotlight.
+- `.venv`, `venv`, `node_modules`, `__pycache__`, `.tox` and `.pytest_cache` are skipped.
+- The launchd agent runs at 02:30 and at login. If the Mac slept through 02:30, the run happens
+  on wake. If today's snapshot already exists, a run does nothing. An interrupted run is
+  resumed by the next one.
+- It uses the Mac's own rsync (Apple openrsync, protocol 29) and needs `ssh hoid` to work
+  without a password. The log is `~/Library/Logs/hoid-projects-backup.log`. A notification
+  appears if a run fails once the newest snapshot is 3 days old, or if a snapshot is missing files.
+
 ## Project Structure
 
 ```
