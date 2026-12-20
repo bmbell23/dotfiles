@@ -81,6 +81,8 @@ take_lock() {
     if ! mkdir "$LOCKDIR" 2> /dev/null; then
         pid=$(cat "$LOCKDIR/pid" 2> /dev/null)
         if [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null; then
+            # Quiet, but a holder that never lets go still gets noticed.
+            notify_if_stale "a run (pid $pid) has held $LOCKDIR since $(stat -f '%Sm' "$LOCKDIR" 2> /dev/null)"
             LOCKDIR=""
             return 1
         fi
@@ -107,13 +109,20 @@ mirror_failed() {
         [ -s "$TMP_OUT" ] && grep -vE '^(sent|total size|Number|Total|Unmatched|Matched|File list|$)' "$TMP_OUT" | tail -n 20
     fi
     printf '%s FAILED: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" > "$STATE/.last-mirror"
-    # Once the mirror is a day behind, say so: at most once a day.
+    notify_if_stale "$*"
+    return 1
+}
+
+# Once the mirror is a day behind, say so (log and notification), at most once a day. Before
+# the first full copy finishes there's no .last-mirror-ok, and nothing to compare.
+notify_if_stale() {
+    [ -f "$STATE/.last-mirror-ok" ] || return 0
     if [ -z "$(find "$STATE/.last-mirror-ok" -mmin -1440 2> /dev/null)" ] \
         && [ "$(cat "$STATE/.notified" 2> /dev/null)" != "$TODAY" ]; then
         echo "$TODAY" > "$STATE/.notified"
-        notify "The hoid mirror hasn't synced for a day: $*"
+        log "mirror: STALE: last good pass $(stat -f '%Sm' "$STATE/.last-mirror-ok"): $1"
+        notify "The hoid mirror hasn't synced for a day: $1"
     fi
-    return 1
 }
 
 mirror_pass() {
@@ -124,7 +133,10 @@ mirror_pass() {
         mirror_failed "less than $MIN_FREE_GB GB free"
         return 1
     fi
-    args=(-rlpt --delete --delete-excluded --itemize-changes --stats -e "$SSH_CMD")
+    # --timeout: a pass whose connection goes quiet (seen after the Mac slept mid-copy: both
+    # ends alive, nothing moving) ends after 10 minutes awake, instead of holding the lock forever.
+    # A no-change pass over the full tree is far shorter than that.
+    args=(-rlpt --delete --delete-excluded --itemize-changes --stats --timeout=600 -e "$SSH_CMD")
     for x in $EXCLUDES; do
         args+=("--exclude=$x/")
     done
