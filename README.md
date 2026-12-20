@@ -110,6 +110,31 @@ git clone https://github.com/bmbell23/dotfiles.git ~/projects/dotfiles
   offline). The last run's output is in `~/Library/Logs/dotfiles-pull.log`.
 - There's no crontab, no `.bashrc` and no `.dircolors` on macOS.
 
+### macOS: a live mirror of hoid's `~/projects`, plus daily snapshots
+
+`scripts/mac/hoid-projects-backup.sh` keeps a one-way copy of hoid's `~/projects` on the Mac,
+pulled over ssh every 5 minutes, and takes a dated snapshot of it each day. It's opt-in:
+`install.sh` doesn't set it up.
+```bash
+~/projects/dotfiles/scripts/mac/hoid-projects-backup.sh install   # launchd agent; starts a run now
+~/projects/dotfiles/scripts/mac/hoid-projects-backup.sh status    # last pass, snapshots, agent state
+```
+- **Mirror:** `~/hoid-projects.noindex`, at most one interval behind hoid (`HOID_BACKUP_INTERVAL`
+  at install; 300 s). Treat it as read-only: the next pass undoes any change made in it.
+- **Snapshots:** `~/Backups/hoid-projects.noindex/<YYYY-MM-DD>`, taken locally from the mirror by the
+  first good pass of each day; `latest` points at the newest. Unchanged files are hard links into
+  the previous snapshot (`--link-dest`), so a day costs only what changed. The 14 newest are kept.
+  Snapshot files are copies, not links to the mirror's, so a change in the mirror can't reach them.
+- `.venv`, `venv`, `node_modules`, `__pycache__`, `.tox` and `.pytest_cache` are skipped. The
+  `.noindex` suffix keeps both out of Spotlight.
+- launchd runs a pass every interval and at login; one missed while the Mac slept runs on wake.
+  On AC power the Mac stays awake for a pass (`caffeinate -s`); on battery it sleeps as usual, and
+  below 20% charge passes are skipped.
+- It uses the Mac's own rsync (Apple openrsync, protocol 29) and needs `ssh hoid` to work
+  without a password. The log is `~/Library/Logs/hoid-projects-backup.log`. A pass that changed
+  nothing doesn't log, and a run of failures logs once. A notification appears once a day while
+  the mirror is more than a day behind.
+
 ## Project Structure
 
 ```
