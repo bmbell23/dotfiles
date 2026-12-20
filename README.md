@@ -105,6 +105,10 @@ git clone https://github.com/bmbell23/dotfiles.git ~/projects/dotfiles
   files are skipped (the list is at the top of the file). zsh history, completion styles,
   BSD `ls` colors and a prompt replace them. `DOTFILES_ZSH_PROMPT=0` before the source line
   keeps your own prompt.
+- The base aliases and functions (`gac`, `gaca`, `gl`, `gp`, `gr`, `setproj`, `bhelp`, ...) live in
+  `bashrc/conf.d/00-base.sh`, so both shells get them, and zsh also loads
+  `bashrc/work/.bash_aliases` (add `.bash_aliases` to `DOTFILES_ZSH_SKIP` to leave it out).
+  `PROJECTS_DIR` is `~/projects`. Put new ones in a conf.d file, not inline in `main.bashrc`.
 - A launchd agent (`~/Library/LaunchAgents/com.bmbell23.dotfiles.pull.plist`) runs
   `git pull --ff-only` every 30 minutes. It's quiet when the pull fails (local commits,
   offline). The last run's output is in `~/Library/Logs/dotfiles-pull.log`.
@@ -140,7 +144,8 @@ pulled over ssh every 5 minutes, and takes a dated snapshot of it each day. It's
 ```
 dotfiles/
 ├── bashrc/
-│   ├── conf.d/            # Configuration modules
+│   ├── conf.d/            # Configuration modules (bash and zsh)
+│   │   ├── 00-base.sh     # PROJECTS_DIR, base aliases and functions (gac, gl, sp, bhelp)
 │   │   ├── 10-aliases.sh  # Alias definitions
 │   │   ├── 20-functions.sh# Shell functions
 │   │   └── 30-package-management.sh
