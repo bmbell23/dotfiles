@@ -2,7 +2,8 @@
 # userland is BSD. ~/.zshrc sources this file (install.sh adds the line); bash keeps
 # using bashrc/main.bashrc, which this file does not load.
 #
-# It loads bashrc/conf.d/*.sh, each file sourced in ksh emulation. That gives 0-based
+# It loads bashrc/conf.d/*.sh, then bashrc/work/.bash_aliases (gac, gr, ...; DO-1802),
+# each file sourced in ksh emulation. That gives 0-based
 # arrays and bash-style word splitting, and the emulation sticks to the functions the file
 # defines, so they behave the same when called from zsh later. `complete -F/-W` goes
 # through bashcompinit; shopt and bind are no-ops while loading. The bash-only files
@@ -10,7 +11,8 @@
 # ls colors, prompt. A new conf.d file loads here too unless it's added to that list.
 #
 # Settings, put before the source line in ~/.zshrc:
-#   DOTFILES_ZSH_SKIP="..."   conf.d file names not to load (replaces the default list)
+#   DOTFILES_ZSH_SKIP="..."   file names not to load (replaces the default list); add
+#                             .bash_aliases to leave out the work aliases
 #   DOTFILES_ZSH_PROMPT=0     keep your own prompt (oh-my-zsh, p10k, ...)
 
 # The checkout: this file's directory, one up. Can be overridden before sourcing.
@@ -37,7 +39,7 @@ typeset -ga _dotfiles_shims
 # 00-exports.sh points HISTFILE at ~/.bash_history; keep zsh's own.
 _dotfiles_histfile=${HISTFILE:-${ZDOTDIR:-$HOME}/.zsh_history}
 
-for _dotfiles_f in "$DOTFILES_DIR"/bashrc/conf.d/*.sh(N); do
+for _dotfiles_f in "$DOTFILES_DIR"/bashrc/conf.d/*.sh(N) "$DOTFILES_DIR"/bashrc/work/.bash_aliases(N); do
     (( ${${=DOTFILES_ZSH_SKIP}[(Ie)${_dotfiles_f:t}]} )) && continue
     [[ -r $_dotfiles_f ]] && emulate ksh -c 'source "$_dotfiles_f"'
 done
@@ -60,7 +62,7 @@ setopt NO_LIST_AMBIGUOUS                                    # show-all-if-ambigu
 compdef _cd cd       # 20-functions.sh gives cd a bash completion; zsh's own is better
 compdef _files lc
 
-# ls and grep colors: BSD ls on macOS takes CLICOLOR (no --color, no dircolors).
+# ls and grep colors: BSD ls on macOS takes CLICOLOR (and has no dircolors).
 if [[ $OSTYPE == darwin* ]]; then
     export CLICOLOR=1
 else
