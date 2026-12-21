@@ -2,9 +2,10 @@
 # Install the dotfiles for the current user.
 #   Linux: ~/.bashrc becomes a loader for bashrc/main.bashrc (the old one is backed up),
 #          plus ~/.dircolors and the cron jobs in cron/crontab.txt.
-#   macOS: zsh (DO-1800). ~/.zshrc gets one line that sources zsh/main.zsh (appended once,
-#          never replaced), and a launchd agent runs git pull --ff-only on this checkout
-#          every 30 minutes. Safe to run again. Keep it bash 3.2: that's /bin/bash on macOS.
+#   macOS: zsh (DO-1800). ~/.zshrc gets one line that sources zsh/main.zsh (added once; a line
+#          for another checkout, or for this one before it was moved, is repointed), and a launchd
+#          agent runs git pull --ff-only on this checkout every 30 minutes. Safe to run again.
+#          Keep it bash 3.2: that's /bin/bash on macOS.
 
 DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -12,8 +13,27 @@ install_darwin() {
     local zshrc="${ZDOTDIR:-$HOME}/.zshrc"
     local line="[ -r \"${DOTFILES_DIR}/zsh/main.zsh\" ] && source \"${DOTFILES_DIR}/zsh/main.zsh\""
 
-    if [ -f "$zshrc" ] && grep -qF "$line" "$zshrc"; then
+    # ~/projects is a synced copy of hoid's (DO-1802): a checkout in there is hoid's, and the
+    # sync undoes whatever git pull does to it.
+    local mirror="${HOID_BACKUP_MIRROR:-$HOME/hoid-projects.noindex}"
+    if [ -d "$mirror" ]; then
+        case "$(cd "$DOTFILES_DIR" && pwd -P)/" in
+        "$(cd "$mirror" && pwd -P)"/*)
+            echo "Error: $DOTFILES_DIR is in the synced copy of hoid ($mirror)."
+            echo "Install from this Mac's own checkout: ~/.dotfiles/install.sh"
+            return 1
+            ;;
+        esac
+    fi
+
+    local other='^\[ -r ".*/zsh/main\.zsh" \] && source ".*/zsh/main\.zsh"$'
+    if [ -f "$zshrc" ] && grep -qxF "$line" "$zshrc"; then
         echo "$zshrc already sources zsh/main.zsh"
+    elif [ -f "$zshrc" ] && grep -qE "$other" "$zshrc"; then
+        local backup="${zshrc}.backup.$(date +%Y%m%d_%H%M%S)"
+        cp -p "$zshrc" "$backup" || return 1
+        NEW_LINE="$line" OTHER="$other" awk '$0 ~ ENVIRON["OTHER"] { if (!n++) print ENVIRON["NEW_LINE"]; next } { print }' "$backup" > "$zshrc"
+        echo "Repointed in ${zshrc}: $line"
     else
         if [ -f "$zshrc" ]; then
             cp -p "$zshrc" "${zshrc}.backup.$(date +%Y%m%d_%H%M%S)"
