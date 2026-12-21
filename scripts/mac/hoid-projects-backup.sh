@@ -1,14 +1,18 @@
 #!/bin/bash
 # A live mirror of hoid's ~/projects on this Mac, plus daily snapshots of it (DO-1801).
+# ~/projects here is a link to it, so the Mac has hoid's layout, ticket worktrees included (DO-1802).
 #
 #   hoid-projects-backup.sh run         a mirror pass, then today's snapshot if it isn't taken (what launchd runs)
-#   hoid-projects-backup.sh install     install the launchd agent: a run every 5 minutes, and at login
+#   hoid-projects-backup.sh install     link ~/projects to the mirror, and install the launchd agent:
+#                                       a run every 5 minutes, and at login
 #   hoid-projects-backup.sh uninstall   remove the launchd agent (the mirror and snapshots stay)
 #   hoid-projects-backup.sh status      the mirror's last pass, the snapshots, the agent
 #
 # Mirror: ~/hoid-projects.noindex, one-way from hoid:projects/ over ssh with the Mac's own rsync
 # (Apple openrsync, protocol 29), --delete, so it is at most one interval behind. Treat it as
-# read-only: the next pass undoes any change made in it. It's outside ~/projects on purpose.
+# read-only: the next pass undoes any change made in it. The dotfiles checkout this script runs
+# from must be outside it (~/.dotfiles), or the sync would overwrite it: install refuses otherwise.
+# Link: ~/projects -> the mirror. install renames a real ~/projects, and never deletes it.
 # Snapshots: ~/Backups/hoid-projects.noindex/<YYYY-MM-DD>, taken locally from the mirror by the
 # first good pass of each day; "latest" points at the newest. Unchanged files are hard links into
 # the previous snapshot (--link-dest), so a day costs only what changed, and a file deleted on hoid
@@ -20,6 +24,7 @@
 # Overrides (environment; install copies the ones that are set into the agent):
 #   HOID_BACKUP_SRC          rsync source                      (hoid:projects/)
 #   HOID_BACKUP_MIRROR       mirror directory                  (~/hoid-projects.noindex)
+#   HOID_BACKUP_LINK         link to the mirror, for install   (~/projects; empty: no link)
 #   HOID_BACKUP_DEST         snapshot directory                (~/Backups/hoid-projects.noindex)
 #   HOID_BACKUP_KEEP         snapshots to keep                 (14)
 #   HOID_BACKUP_INTERVAL     seconds between runs, for install (300)
@@ -34,6 +39,7 @@ export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 
 SRC="${HOID_BACKUP_SRC:-hoid:projects/}"
 MIRROR="${HOID_BACKUP_MIRROR:-$HOME/hoid-projects.noindex}"
+LINK="${HOID_BACKUP_LINK-$HOME/projects}"
 DEST="${HOID_BACKUP_DEST:-$HOME/Backups/hoid-projects.noindex}"
 KEEP="${HOID_BACKUP_KEEP:-14}"
 # The full tree's file list (~236k entries, 5 MB) reaches the Mac in ~6 s, so a pass that changes
@@ -248,6 +254,13 @@ cmd_run() {
 cmd_status() {
     local s
     echo "Mirror: $MIRROR"
+    if [ -n "$LINK" ]; then
+        if [ "$LINK" -ef "$MIRROR" ]; then
+            echo "  link: $LINK"
+        else
+            echo "  link: $LINK is not a link to it (run: $0 install)"
+        fi
+    fi
     echo "  last pass: $(cat "$STATE/.last-mirror" 2> /dev/null || echo never)"
     echo "Snapshots in $DEST (keeping $KEEP):"
     for s in $(list_snapshots); do
@@ -264,14 +277,60 @@ cmd_status() {
     echo "Log: $LOG"
 }
 
+# True if directory $1 is $2 or inside it, links resolved.
+is_inside() {
+    local dir parent
+    dir=$(cd "$1" 2> /dev/null && pwd -P) || return 1
+    parent=$(cd "$2" 2> /dev/null && pwd -P) || return 1
+    case "$dir/" in
+        "$parent"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# $LINK -> the mirror. A real directory there is renamed; a link to somewhere else is an error.
+link_projects() {
+    local old
+    if [ -z "$LINK" ]; then
+        return 0
+    fi
+    if [ "$LINK" -ef "$MIRROR" ]; then
+        echo "$LINK is already $MIRROR"
+        return 0
+    fi
+    if [ -L "$LINK" ]; then
+        echo "Error: $LINK is a link to $(readlink "$LINK"), not to $MIRROR; remove it first" >&2
+        return 1
+    fi
+    if [ -e "$LINK" ]; then
+        old="$LINK.before-mirror.$(date +%Y%m%d_%H%M%S)"
+        mv "$LINK" "$old" || return 1
+        echo "Renamed the existing $LINK to $old"
+    fi
+    ln -s "$MIRROR" "$LINK" || return 1
+    echo "Linked $LINK -> $MIRROR"
+}
+
 cmd_install() {
-    local plist="$HOME/Library/LaunchAgents/$LABEL.plist" script domain env var val
+    local plist="$HOME/Library/LaunchAgents/$LABEL.plist" script domain env var val tries
     if [ "$(uname -s)" != "Darwin" ]; then
         echo "install is for macOS (launchd)" >&2
         return 1
     fi
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     domain="gui/$(id -u)"
+
+    # The checkout can't be in the mirror (the sync overwrites it) or in a ~/projects that's about
+    # to be renamed (the agent's path would then lead into the mirror).
+    mkdir -p "$MIRROR" || return 1
+    if is_inside "$(dirname "$script")" "$MIRROR" || { [ -n "$LINK" ] && is_inside "$(dirname "$script")" "$LINK"; }; then
+        echo "Error: this dotfiles checkout is inside ${LINK:-$MIRROR}, which is the synced copy of hoid." >&2
+        echo "Install from a checkout outside it. To move this Mac's own checkout, or make one:" >&2
+        echo "  mv <checkout> ~/.dotfiles    or    git clone https://github.com/bmbell23/dotfiles.git ~/.dotfiles" >&2
+        echo "  ~/.dotfiles/install.sh && ~/.dotfiles/scripts/mac/$(basename "$script") install" >&2
+        return 1
+    fi
+    link_projects || return 1
 
     # Overrides set now go into the agent; unset ones follow the script's defaults.
     env=""
@@ -317,12 +376,19 @@ EOF
         echo "Error: $plist is not a valid plist" >&2
         return 1
     fi
-    # bootout returns before the old job is gone: retry the bootstrap once (as install.sh does).
+    # bootout returns before the old job is gone, and a pass in progress can take launchd 20 s to
+    # end (its ExitTimeOut); until then bootstrap fails with "5: Input/output error". Keep trying.
     launchctl bootout "$domain/$LABEL" 2> /dev/null
-    if ! launchctl bootstrap "$domain" "$plist" 2> /dev/null; then
+    tries=0
+    until launchctl bootstrap "$domain" "$plist" 2> /dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 15 ]; then
+            launchctl bootstrap "$domain" "$plist" && break
+            echo "Error: $LABEL is NOT loaded; run this again" >&2
+            return 1
+        fi
         sleep 2
-        launchctl bootstrap "$domain" "$plist" || return 1
-    fi
+    done
     echo "launchd agent $LABEL loaded: $script run, every ${INTERVAL}s and at login"
     echo "It starts a run now (RunAtLoad); follow it with: tail -f $LOG"
 }
@@ -331,7 +397,7 @@ cmd_uninstall() {
     local plist="$HOME/Library/LaunchAgents/$LABEL.plist"
     launchctl bootout "gui/$(id -u)/$LABEL" 2> /dev/null
     rm -f "$plist"
-    echo "launchd agent $LABEL removed; $MIRROR and the snapshots in $DEST are untouched"
+    echo "launchd agent $LABEL removed; $MIRROR, ${LINK:+the link $LINK }and the snapshots in $DEST are untouched"
 }
 
 case "${1:-}" in
@@ -340,7 +406,7 @@ case "${1:-}" in
     install) cmd_install ;;
     uninstall) cmd_uninstall ;;
     *)
-        sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
         exit 2
         ;;
 esac

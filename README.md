@@ -95,11 +95,13 @@ Example:
 
 Same two steps; `install.sh` sees Darwin and does the zsh setup instead:
 ```bash
-git clone https://github.com/bmbell23/dotfiles.git ~/projects/dotfiles
-~/projects/dotfiles/install.sh
+git clone https://github.com/bmbell23/dotfiles.git ~/.dotfiles
+~/.dotfiles/install.sh
 ```
-- `~/.zshrc` gets one line that sources `zsh/main.zsh`. The line is appended once, and
-  the rest of the file is left alone. A backup is made first.
+- The checkout goes in `~/.dotfiles`, not `~/projects`: on the Mac `~/projects` is the synced copy
+  of hoid's (below). `install.sh` refuses to run from a checkout in that copy.
+- `~/.zshrc` gets one line that sources `zsh/main.zsh`. It's added once (after moving the checkout,
+  a rerun repoints it), and the rest of the file is left alone. A backup is made first.
 - `zsh/main.zsh` loads the portable `bashrc/conf.d` files in ksh emulation, so the bash
   functions run unchanged and `complete -F` goes through `bashcompinit`. The bash-only
   files are skipped (the list is at the top of the file). zsh history, completion styles,
@@ -114,17 +116,21 @@ git clone https://github.com/bmbell23/dotfiles.git ~/projects/dotfiles
   offline). The last run's output is in `~/Library/Logs/dotfiles-pull.log`.
 - There's no crontab, no `.bashrc` and no `.dircolors` on macOS.
 
-### macOS: a live mirror of hoid's `~/projects`, plus daily snapshots
+### macOS: `~/projects` is a live mirror of hoid's, plus daily snapshots
 
 `scripts/mac/hoid-projects-backup.sh` keeps a one-way copy of hoid's `~/projects` on the Mac,
 pulled over ssh every 5 minutes, and takes a dated snapshot of it each day. It's opt-in:
 `install.sh` doesn't set it up.
 ```bash
-~/projects/dotfiles/scripts/mac/hoid-projects-backup.sh install   # launchd agent; starts a run now
-~/projects/dotfiles/scripts/mac/hoid-projects-backup.sh status    # last pass, snapshots, agent state
+~/.dotfiles/scripts/mac/hoid-projects-backup.sh install   # ~/projects link + launchd agent; starts a run now
+~/.dotfiles/scripts/mac/hoid-projects-backup.sh status    # link, last pass, snapshots, agent state
 ```
 - **Mirror:** `~/hoid-projects.noindex`, at most one interval behind hoid (`HOID_BACKUP_INTERVAL`
-  at install; 300 s). Treat it as read-only: the next pass undoes any change made in it.
+  at install; 300 s). `install` makes `~/projects` a link to it, so the Mac has hoid's exact layout,
+  ticket worktrees included. A real `~/projects` is renamed to `~/projects.before-mirror.<time>`,
+  never deleted (`HOID_BACKUP_LINK=` at install: no link).
+- **One-way, hoid to Mac.** The next pass overwrites any edit made in `~/projects` on the Mac and
+  deletes anything created there. Work on hoid, or in a clone outside `~/projects`.
 - **Snapshots:** `~/Backups/hoid-projects.noindex/<YYYY-MM-DD>`, taken locally from the mirror by the
   first good pass of each day; `latest` points at the newest. Unchanged files are hard links into
   the previous snapshot (`--link-dest`), so a day costs only what changed. The 14 newest are kept.
@@ -138,6 +144,17 @@ pulled over ssh every 5 minutes, and takes a dated snapshot of it each day. It's
   without a password. The log is `~/Library/Logs/hoid-projects-backup.log`. A pass that changed
   nothing doesn't log, and a run of failures logs once. A notification appears once a day while
   the mirror is more than a day behind.
+
+**git in the ticket worktrees on the Mac.** The main clones work as they are. A worktree's `.git`
+file holds an absolute hoid path (`/home/bbell/projects/...`), so git there fails with
+`not a git repository` until `/home/bbell` exists on the Mac. macOS reserves `/home` for its
+automounter, so that takes root, once (a macOS upgrade may put `/etc/auto_master` back):
+```bash
+sudo sed -i.bak 's|^/home|#/home|' /etc/auto_master   # stop automounting /home
+sudo automount -vc
+sudo ln -s /Users/bbell /System/Volumes/Data/home/bbell
+git -C ~/projects/BMB/dotfiles/<worktree> status      # check
+```
 
 ## Project Structure
 
